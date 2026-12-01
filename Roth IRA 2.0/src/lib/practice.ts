@@ -138,6 +138,14 @@ export interface PracticeSession {
   mystery?: boolean;
   /** The scenario itself, for one the user built rather than a preset. */
   custom?: PracticeScenario;
+  /** Stop-loss and target prices per symbol, checked at each close as the days advance. */
+  exits?: Record<string, ExitPlan>;
+}
+
+/** Sell everything held at the close of a day it reaches either price. */
+export interface ExitPlan {
+  stop?: number;
+  target?: number;
 }
 
 export type OrderSide = 'BUY' | 'SELL';
@@ -200,11 +208,66 @@ export const startSession = (
 /** True once the clock has reached the last market day. */
 export const isFinished = (session: PracticeSession, market: PracticeMarket) => session.day >= market.dates.length - 1;
 
-/** Move the clock forward, never past the last day and never backward. */
-export const advance = (session: PracticeSession, market: PracticeMarket, days: number): PracticeSession => ({
-  ...session,
-  day: Math.min(session.day + Math.max(0, Math.floor(days)), market.dates.length - 1),
-});
+/**
+ * Move the clock forward, never past the last day and never backward. Each
+ * day passed checks the stops and targets against that day's close, in order,
+ * so an exit fills on the first close that reaches it and never sees a later day.
+ */
+export const advance = (session: PracticeSession, market: PracticeMarket, days: number): PracticeSession => {
+  const lastDay = Math.min(session.day + Math.max(0, Math.floor(days)), market.dates.length - 1);
+  if (!session.exits || Object.keys(session.exits).length === 0) return { ...session, day: lastDay };
+
+  let transactions = session.transactions;
+  const exits = { ...session.exits };
+  for (let day = session.day + 1; day <= lastDay; day++) {
+    for (const [symbol, exit] of Object.entries(exits)) {
+      if (!market.bars[symbol]) continue;
+      const close = closeAt(market, symbol, day);
+      const kind = exit.stop !== undefined && close <= exit.stop ? 'Stop-loss'
+        : exit.target !== undefined && close >= exit.target ? 'Target'
+          : null;
+      if (!kind) continue;
+      const held = replayTransactions(transactions.filter(tx => tx.date <= market.dates[day]))
+        .positions.find(p => p.symbol === symbol)?.shares ?? 0;
+      delete exits[symbol];
+      if (held <= 0) continue;
+      transactions = [...transactions, {
+        id: `p${String(transactions.length).padStart(3, '0')}`,
+        date: market.dates[day],
+        type: 'SELL',
+        symbol,
+        shares: held,
+        pricePerShare: close,
+        amount: held * close,
+        note: kind,
+      }];
+    }
+  }
+  return { ...session, day: lastDay, transactions, exits };
+};
+
+/**
+ * Set or clear the stop and target for one symbol. For a long position the
+ * stop must sit below the current close and the target above it, or the exit
+ * would fire at once.
+ */
+export const setExit = (
+  session: PracticeSession,
+  market: PracticeMarket,
+  symbol: string,
+  exit: ExitPlan | null,
+): { session?: PracticeSession; error?: string } => {
+  const exits = { ...(session.exits ?? {}) };
+  if (!exit || (exit.stop === undefined && exit.target === undefined)) {
+    delete exits[symbol];
+    return { session: { ...session, exits } };
+  }
+  const price = closeAt(market, symbol, session.day);
+  if (exit.stop !== undefined && !(exit.stop > 0 && exit.stop < price)) return { error: 'Set the stop below today’s close.' };
+  if (exit.target !== undefined && !(exit.target > price)) return { error: 'Set the target above today’s close.' };
+  exits[symbol] = exit;
+  return { session: { ...session, exits } };
+};
 
 export interface PositionState {
   symbol: string;
@@ -493,6 +556,8 @@ export const isValidSession = (value: unknown, market: PracticeMarket): value is
       && session.day < market.dates.length
       && Array.isArray(session.transactions)
       && session.transactions.length > 0
-      && session.transactions.every(isValidTransaction),
+      && session.transactions.every(isValidTransaction)
+      && (session.exits === undefined || (typeof session.exits === 'object' && session.exits !== null
+        && Object.values(session.exits).every(exit => exit && typeof exit === 'object'))),
   );
 };

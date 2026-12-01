@@ -25,6 +25,7 @@ import {
   placeOrder,
   rescaleForMystery,
   scenarioStartDay,
+  setExit,
   startSession,
   visibleBars,
   type OrderImpact,
@@ -206,6 +207,9 @@ export function PracticeScreen({ formatCurrency, level }: PracticeScreenProps) {
   const [pending, setPending] = useState<PendingOrder | null>(null);
   const [custom, setCustom] = useState({ symbols: 'AAPL, MSFT', start: '2019-01-02', end: '2019-12-31', startingCash: '10000' });
   const [allBotTrades, setAllBotTrades] = useState(false);
+  /** The stop and target boxes while being edited, and why a save was refused. */
+  const [exitDraft, setExitDraft] = useState({ stop: '', target: '' });
+  const [exitError, setExitError] = useState<string | null>(null);
 
   // Resume a saved session: fetch its prices, then check it still fits them.
   useEffect(() => {
@@ -291,6 +295,8 @@ export function PracticeScreen({ formatCurrency, level }: PracticeScreenProps) {
     setPending(null);
     setPlaying(false);
     setAllBotTrades(false);
+    setExitDraft({ stop: '', target: '' });
+    setExitError(null);
     setRestored(true);
   };
 
@@ -503,6 +509,29 @@ export function PracticeScreen({ formatCurrency, level }: PracticeScreenProps) {
   const sharesNum = Number(sharesInput);
   const preview = sharesInput && Number.isFinite(sharesNum) && sharesNum > 0 ? sharesNum * price : null;
 
+  const exit = session.exits?.[asset.symbol];
+  const levels = [
+    ...(exit?.target !== undefined ? [{ value: exit.target, label: `Target ${formatCurrency(exit.target)}`, tone: 'up' as const }] : []),
+    ...(exit?.stop !== undefined ? [{ value: exit.stop, label: `Stop ${formatCurrency(exit.stop)}`, tone: 'down' as const }] : []),
+  ];
+  const draftStop = parseFloat(exitDraft.stop);
+  const draftTarget = parseFloat(exitDraft.target);
+  const exitRisk = draftStop > 0 && position.averageCost > 0 ? position.averageCost - draftStop : null;
+  const exitReward = draftTarget > 0 && position.averageCost > 0 ? draftTarget - position.averageCost : null;
+
+  const saveExit = (event: FormEvent) => {
+    event.preventDefault();
+    const plan = {
+      ...(exitDraft.stop.trim() ? { stop: draftStop } : {}),
+      ...(exitDraft.target.trim() ? { target: draftTarget } : {}),
+    };
+    if (Object.values(plan).some(n => !Number.isFinite(n))) return setExitError('Enter prices as numbers.');
+    const result = setExit(session, market, asset.symbol, plan);
+    if (result.error) return setExitError(result.error);
+    setSession(result.session!);
+    setExitError(null);
+  };
+
   // Everything shown reads prices through `visibleBars` only.
   const points = visibleBars(market.bars[asset.symbol], session.day).map(bar => ({ date: bar.date, value: bar.close ?? bar.price }));
 
@@ -519,6 +548,8 @@ export function PracticeScreen({ formatCurrency, level }: PracticeScreenProps) {
     if (!window.confirm('Restart this scenario? Your practice trades will be cleared.')) return;
     setPlaying(false);
     setPending(null);
+    setExitDraft({ stop: '', target: '' });
+    setExitError(null);
     setSession(startSession(scenario, baseMarket!, { mystery, custom: Boolean(session.custom) }));
   };
 
@@ -622,7 +653,16 @@ export function PracticeScreen({ formatCurrency, level }: PracticeScreenProps) {
                       type="button"
                       role="tab"
                       aria-selected={active}
-                      onClick={() => { setSelected(a.symbol); setSharesInput(''); setPending(null); setOrderError(null); }}
+                      onClick={() => {
+                        setSelected(a.symbol);
+                        setSharesInput('');
+                        setPending(null);
+                        setOrderError(null);
+                        // Each stock's boxes start from its own saved stop and target.
+                        const saved = session.exits?.[a.symbol];
+                        setExitDraft({ stop: saved?.stop?.toString() ?? '', target: saved?.target?.toString() ?? '' });
+                        setExitError(null);
+                      }}
                       className={cn(
                         '-mb-px flex items-baseline gap-2 border-b-2 px-3 py-2.5 text-sm transition-colors',
                         active ? 'border-accent text-ink' : 'border-transparent text-muted hover:text-ink',
@@ -654,6 +694,7 @@ export function PracticeScreen({ formatCurrency, level }: PracticeScreenProps) {
                 markerLabel="you start"
                 baseline={closeAt(market, asset.symbol, startDay)}
                 futureCaption={finished ? undefined : 'Later days are hidden'}
+                levels={levels}
                 ariaLabel={`${label} closing prices up to ${mystery ? dayLabel(session.day) : longDate(today)}. Later days are hidden.`}
                 formatValue={formatCurrency}
                 formatDate={showDate}
@@ -690,6 +731,7 @@ export function PracticeScreen({ formatCurrency, level }: PracticeScreenProps) {
                         {tx.type === 'BUY' ? 'Bought' : 'Sold'}
                       </span>{' '}
                       {tx.shares} <span className="font-mono">{labels[tx.symbol ?? ''] ?? tx.symbol}</span>
+                      {tx.note && <span className="ml-2 rounded bg-chip px-1.5 py-0.5 text-xs text-ink-2">{tx.note === 'Target' ? 'target reached' : 'stop-loss'}</span>}
                     </span>
                     <span className="text-muted">
                       {showDate(tx.date)} · {formatCurrency(tx.pricePerShare ?? 0)} · {formatCurrency(tx.amount)}
@@ -819,7 +861,16 @@ export function PracticeScreen({ formatCurrency, level }: PracticeScreenProps) {
                 held.map(p => (
                   <div key={p.symbol} className="flex justify-between gap-3 border-t border-line-soft py-2">
                     <dt className="text-ink-2"><span className="font-mono">{labels[p.symbol]}</span> · {p.shares}</dt>
-                    <dd className="text-right">{formatCurrency(p.value)} <span className="text-muted">· avg {formatCurrency(p.averageCost)}</span></dd>
+                    <dd className="text-right">
+                      {formatCurrency(p.value)} <span className="text-muted">· avg {formatCurrency(p.averageCost)}</span>
+                      {session.exits?.[p.symbol] && (
+                        <span className="block text-xs text-muted">
+                          {session.exits[p.symbol].stop !== undefined && <span className="text-down">stop {formatCurrency(session.exits[p.symbol].stop!)}</span>}
+                          {session.exits[p.symbol].stop !== undefined && session.exits[p.symbol].target !== undefined && ' · '}
+                          {session.exits[p.symbol].target !== undefined && <span className="text-up">target {formatCurrency(session.exits[p.symbol].target!)}</span>}
+                        </span>
+                      )}
+                    </dd>
                   </div>
                 ))
               )}
@@ -978,6 +1029,73 @@ export function PracticeScreen({ formatCurrency, level }: PracticeScreenProps) {
                 )}
                 {playing && <p className="mt-2 text-xs text-muted">Pause to trade.</p>}
                 {orderError && <p role="alert" className="mt-2 text-sm font-medium text-down">{orderError}</p>}
+              </form>
+            </section>
+          )}
+
+          {!finished && position.shares > 0 && (
+            <section aria-labelledby="practice-exit" className="rounded-lg border border-line p-5">
+              <h2 id="practice-exit" className="text-sm font-medium text-muted">Stop and target for {label}</h2>
+              <p className="mt-1 text-xs leading-relaxed text-muted">
+                {level === 'BEGINNER'
+                  ? `Decide your exit in advance. If a day closes at or below the stop, all ${position.shares} shares are sold at that close; at or above the target, the same. It’s checked at each close, like every practice order, so a price can pass your stop during the day and close beyond it.`
+                  : 'Sells everything held at the first close that reaches either price.'}
+              </p>
+              <form onSubmit={saveExit} className="mt-3">
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label htmlFor="practice-stop" className="text-sm text-down">Stop</label>
+                    <input
+                      id="practice-stop"
+                      type="number"
+                      step="any"
+                      min="0"
+                      value={exitDraft.stop}
+                      onChange={e => { setExitDraft(d => ({ ...d, stop: e.target.value })); setExitError(null); }}
+                      placeholder={exit?.stop !== undefined ? String(exit.stop) : 'none'}
+                      className="mt-1 h-11 w-full rounded-lg border border-edge bg-surface px-3 text-sm text-ink placeholder:text-muted focus:border-accent focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="practice-target" className="text-sm text-up">Target</label>
+                    <input
+                      id="practice-target"
+                      type="number"
+                      step="any"
+                      min="0"
+                      value={exitDraft.target}
+                      onChange={e => { setExitDraft(d => ({ ...d, target: e.target.value })); setExitError(null); }}
+                      placeholder={exit?.target !== undefined ? String(exit.target) : 'none'}
+                      className="mt-1 h-11 w-full rounded-lg border border-edge bg-surface px-3 text-sm text-ink placeholder:text-muted focus:border-accent focus:outline-none"
+                    />
+                  </div>
+                </div>
+                {(exitRisk !== null || exitReward !== null) && (
+                  <p className="mt-2 text-xs leading-relaxed text-ink-2">
+                    From your average cost of {formatCurrency(position.averageCost)}:
+                    {exitRisk !== null && <> risking <span className="text-down">{formatCurrency(Math.abs(exitRisk) * position.shares)}</span></>}
+                    {exitRisk !== null && exitReward !== null && ' to make '}
+                    {exitReward !== null && <><span className="text-up">{formatCurrency(Math.abs(exitReward) * position.shares)}</span></>}
+                    {exitRisk !== null && exitReward !== null && exitRisk > 0 && (
+                      <> — {(exitReward / exitRisk).toFixed(2)} : 1{level === 'BEGINNER' && `, so you aim to make ${formatCurrency(exitReward / exitRisk)} for each ${formatCurrency(1)} you could lose`}</>
+                    )}.
+                  </p>
+                )}
+                <div className="mt-3 flex flex-wrap gap-2">
+                  <button type="submit" className="h-11 rounded-full bg-accent px-5 text-sm font-medium text-on-accent hover:bg-accent-strong">
+                    {exit ? 'Update' : 'Set'} stop and target
+                  </button>
+                  {exit && (
+                    <button
+                      type="button"
+                      onClick={() => { setSession(setExit(session, market, asset.symbol, null).session!); setExitDraft({ stop: '', target: '' }); }}
+                      className="h-11 rounded-full border border-edge px-4 text-sm font-medium text-ink hover:bg-surface"
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
+                {exitError && <p role="alert" className="mt-2 text-sm font-medium text-down">{exitError}</p>}
               </form>
             </section>
           )}

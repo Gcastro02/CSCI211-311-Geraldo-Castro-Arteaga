@@ -1,4 +1,5 @@
 import { useMemo, useState, type PointerEvent } from 'react';
+import { cn } from '../../lib/utils';
 
 export interface LinePoint {
   date: string;
@@ -35,6 +36,8 @@ interface LineChartProps {
   markerLabel?: string;
   /** Shown over the empty part of the timeline when `slots` leaves room. */
   futureCaption?: string;
+  /** Dashed price levels across the chart, such as a stop-loss and a target. */
+  levels?: { value: number; label: string; tone: 'up' | 'down' }[];
 }
 
 const WIDTH = 1000;
@@ -62,6 +65,7 @@ export function LineChart({
   markerIndex,
   markerLabel,
   futureCaption,
+  levels = [],
 }: LineChartProps) {
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
   const candles = mode === 'candles' && points.some(p => p.open != null && p.high != null && p.low != null);
@@ -72,8 +76,10 @@ export function LineChart({
     const highs = points.map(p => (candles ? p.high ?? p.value : p.value));
     const lows = points.map(p => (candles ? p.low ?? p.value : p.value));
     // Keep the reference line on the chart even when price never reached it.
-    let lo = Math.min(...lows, reference);
-    let hi = Math.max(...highs, reference);
+    // Levels stay in view too, so a stop below every price so far still shows.
+    const levelValues = levels.map(level => level.value);
+    let lo = Math.min(...lows, reference, ...levelValues);
+    let hi = Math.max(...highs, reference, ...levelValues);
     const pad = (hi - lo) * 0.1 || Math.abs(hi) * 0.01 || 1;
     lo -= pad;
     hi += pad;
@@ -98,7 +104,7 @@ export function LineChart({
       bodyWidth: Math.max(step * 0.6, 0.5),
       up: points[points.length - 1].value >= reference,
     };
-  }, [points, height, candles, baseline, slots]);
+  }, [points, height, candles, baseline, slots, levels.map(level => level.value).join(',')]);
 
   if (!geometry) {
     return (
@@ -163,6 +169,19 @@ export function LineChart({
             vectorEffect="non-scaling-stroke"
             style={{ stroke: 'var(--grid)' }}
           />
+          {levels.map(level => (
+            <line
+              key={level.label}
+              x1={0}
+              x2={WIDTH}
+              y1={geometry.y(level.value)}
+              y2={geometry.y(level.value)}
+              strokeWidth={1.5}
+              strokeDasharray="6 4"
+              vectorEffect="non-scaling-stroke"
+              style={{ stroke: level.tone === 'up' ? 'var(--up)' : 'var(--down)' }}
+            />
+          ))}
           {candles ? (
             points.map((p, i) => {
               const open = p.open ?? p.value;
@@ -198,6 +217,16 @@ export function LineChart({
             </>
           )}
         </svg>
+
+        {levels.map(level => (
+          <span
+            key={level.label}
+            className={cn('pointer-events-none absolute right-1 -translate-y-full px-1 text-[11px] font-medium', level.tone === 'up' ? 'text-up' : 'text-down')}
+            style={{ top: `${(geometry.y(level.value) / height) * 100}%` }}
+          >
+            {level.label}
+          </span>
+        ))}
 
         {futureCaption && geometry.lastX < WIDTH * 0.85 && (
           <span
