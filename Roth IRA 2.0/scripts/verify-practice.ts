@@ -21,6 +21,7 @@ import {
   orderImpact,
   placeOrder,
   rescaleForMystery,
+  setExit,
   startSession,
   visibleBars,
   worstDrawdown,
@@ -245,6 +246,35 @@ const multi: PracticeScenario = {
   check('custom scenario: must end before today', Boolean(bad({ end: '2026-10-20' })));
   check('custom scenario: at least a month long', Boolean(bad({ end: '2019-01-20' })));
   check('custom scenario: sensible starting cash', Boolean(bad({ startingCash: 0 })));
+}
+
+// ---------------------------------------------------------------------------
+// Stop-loss and target: checked at each close as the days advance
+{
+  // TEST closes: day 2 = 100, 3 = 90, 4 = 80, 5 = 150, 6 = 120 (trading starts on day 2).
+  const start = startSession(scenario, market)!;
+  const bought = placeOrder(start, market, scenario, 'TEST', 'BUY', 5).session!;
+  check('exits: a stop above today’s close is refused', Boolean(setExit(bought, market, 'TEST', { stop: 120 }).error));
+  check('exits: a target below today’s close is refused', Boolean(setExit(bought, market, 'TEST', { target: 90 }).error));
+
+  const withStop = setExit(bought, market, 'TEST', { stop: 85, target: 140 }).session!;
+  const dayAfter = advance(withStop, market, 1);
+  check('exits: a close above the stop leaves the shares', accountState(dayAfter, market, scenario).positions[0].shares === 5);
+  const stopped = advance(withStop, market, 2);
+  const sale = stopped.transactions.at(-1)!;
+  check('exits: the first close at or below the stop sells everything', sale.type === 'SELL' && sale.shares === 5 && sale.date === DATES[4]);
+  check('exits: at that day’s close, and labelled', sale.pricePerShare === 80 && sale.note === 'Stop-loss');
+  check('exits: a fired exit is cleared', !stopped.exits!.TEST);
+  check('exits: jumping ahead fills on the first day it was reached, not a later one', advance(withStop, market, 10).transactions.at(-1)!.date === DATES[4]);
+
+  const withTarget = setExit(bought, market, 'TEST', { target: 140 }).session!;
+  const hit = advance(withTarget, market, 10);
+  check('exits: a close at or above the target sells everything', hit.transactions.at(-1)!.note === 'Target' && hit.transactions.at(-1)!.pricePerShare === 150);
+  check('exits: one step at a time gives the same result', JSON.stringify(advance(advance(advance(withTarget, market, 1), market, 1), market, 1).transactions) === JSON.stringify(advance(withTarget, market, 3).transactions));
+  check('exits: with no shares held, nothing is sold', advance(setExit(start, market, 'TEST', { stop: 85 }).session!, market, 10).transactions.length === 1);
+  check('exits: clearing one removes it', !setExit(withTarget, market, 'TEST', null).session!.exits!.TEST);
+  check('exits: a saved session with exits is accepted', isValidSession(withTarget, market));
+  check('exits: a damaged exit list is rejected', !isValidSession({ ...withTarget, exits: { TEST: null } }, market));
 }
 
 // ---------------------------------------------------------------------------

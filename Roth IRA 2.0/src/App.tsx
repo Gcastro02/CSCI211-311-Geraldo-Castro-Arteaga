@@ -1062,6 +1062,9 @@ export default function App() {
             priceStatus={priceStatus}
             onOpenStock={openStock}
             formatCurrency={formatCurrency}
+            formatDate={formatDate}
+            accountSize={riskAudit.totalValue}
+            level={level}
           />
         ) : activeTab === 'practice' ? (
           <PracticeScreen formatCurrency={formatCurrency} level={level} />

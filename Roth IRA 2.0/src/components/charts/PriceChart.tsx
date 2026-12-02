@@ -18,6 +18,8 @@ import {
 } from 'lightweight-charts';
 import { PriceData } from '../../types';
 import { INITIAL_VISIBLE_BARS, movingAverage } from '../../lib/chartData';
+import { PositionPlan, PositionSide, defaultPlan, movePlanLine } from '../../lib/positionPlan';
+import { PositionPrimitive } from './positionPrimitive';
 import { parseDay } from '../../lib/utils';
 
 export type ChartStyle = 'candles' | 'line';
@@ -38,7 +40,18 @@ interface PriceChartProps {
   baseline?: number;
   /** Pixel height; omitted, the chart fills its container. */
   height?: number;
+  /** A planned trade drawn on the chart, with draggable entry, stop and target. */
+  position?: PositionPlan | null;
+  onPositionChange?: (plan: PositionPlan) => void;
+  /** Waiting for a click to place a new plan of this side. */
+  placing?: PositionSide | null;
 }
+
+/**
+ * How the chart takes scrolling. Sideways finger drags move through time; an
+ * up-and-down swipe is left to the page, or a phone-sized chart would trap it.
+ */
+const SCROLLING = { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: false };
 
 /** One color per moving average, from the theme, so they read in both themes. */
 const AVERAGE_TOKENS = ['--accent', '--warn', '--muted'];
@@ -147,8 +160,15 @@ function PriceChartInner({
   averages = [],
   baseline,
   height,
+  position = null,
+  onPositionChange,
+  placing = null,
 }: PriceChartProps) {
   const bars = useMemo(() => inOrder(rawBars), [rawBars]);
+  const positionPrimitive = useRef(new PositionPrimitive());
+  /** The latest props, for pointer handlers that outlive renders. */
+  const live = useRef({ bars, position, onPositionChange, placing });
+  live.current = { bars, position, onPositionChange, placing };
   const container = useRef<HTMLDivElement>(null);
   const chart = useRef<IChartApi | null>(null);
   const priceSeries = useRef<ISeriesApi<SeriesType> | null>(null);
@@ -168,6 +188,7 @@ function PriceChartInner({
     if (!container.current) return;
     const created = createChart(container.current, {
       autoSize: true,
+      handleScroll: SCROLLING,
       crosshair: { mode: CrosshairMode.Normal },
       rightPriceScale: { scaleMargins: { top: 0.1, bottom: 0.25 } },
       timeScale: {
@@ -249,6 +270,7 @@ function PriceChartInner({
       priceSeries.current = style === 'candles'
         ? api.addSeries(CandlestickSeries, {})
         : api.addSeries(AreaSeries, { lineWidth: 2 });
+      priceSeries.current.attachPrimitive(positionPrimitive.current);
       drawn.current.style = style;
     }
     const series = priceSeries.current;
@@ -347,6 +369,121 @@ function PriceChartInner({
     api.subscribeCrosshairMove(onMove);
     return () => api.unsubscribeCrosshairMove(onMove);
   }, [bars, style, dataKey, showVolume, averages.join(','), baseline, intraday, themeVersion]);
+
+  // The plan on the chart.
+  useEffect(() => {
+    const primitive = positionPrimitive.current;
+    primitive.plan = position;
+    primitive.formatPrice = formatPrice;
+    primitive.colors = { up: token('--up'), down: token('--down'), ink: token('--ink'), muted: token('--muted'), canvas: token('--canvas') };
+    const start = position ? bars.findIndex(bar => bar.date >= position.entryDate) : -1;
+    primitive.startIndex = start < 0 ? Math.max(0, bars.length - 1) : start;
+    primitive.update();
+  }, [position, bars, themeVersion, formatPrice]);
+
+  // Placing a plan with a click, and dragging its lines. Handled before the
+  // chart sees the pointer, so a drag moves a line instead of scrolling.
+  useEffect(() => {
+    const element = container.current;
+    if (!element) return;
+    const primitive = positionPrimitive.current;
+    let dragging: 'entry' | 'stop' | 'target' | null = null;
+
+    const point = (event: PointerEvent) => {
+      const rect = element.getBoundingClientRect();
+      return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+    };
+    const lineAt = (x: number, y: number, reach = 6) => {
+      const g = primitive.geometry();
+      if (!g || x < g.left - 4 || x > g.right) return null;
+      const hits = (['stop', 'target', 'entry'] as const)
+        .map(name => ({ name, distance: Math.abs(g[name] - y) }))
+        .filter(hit => hit.distance <= reach)
+        .sort((a, b) => a.distance - b.distance);
+      return hits[0]?.name ?? null;
+    };
+    const setScrolling = (on: boolean) => chart.current?.applyOptions({ handleScroll: on ? SCROLLING : false, handleScale: on });
+
+    const down = (event: PointerEvent) => {
+      const { bars: current, placing: side, position: plan, onPositionChange: change } = live.current;
+      const series = priceSeries.current;
+      const api = chart.current;
+      if (!series || !api || !change || current.length === 0) return;
+      const { x, y } = point(event);
+      if (side) {
+        const price = series.coordinateToPrice(y);
+        const logical = api.timeScale().coordinateToLogical(x);
+        if (price === null || logical === null) return;
+        const index = Math.min(current.length - 1, Math.max(0, Math.round(logical)));
+        event.stopPropagation();
+        event.preventDefault();
+        change(defaultPlan(side, price, current[index].date, current.slice(0, index + 1)));
+        return;
+      }
+      // A finger gets a wider grab area than a mouse pointer.
+      const hit = plan ? lineAt(x, y, event.pointerType === 'touch' ? 14 : 6) : null;
+      if (!hit) return;
+      event.stopPropagation();
+      event.preventDefault();
+      dragging = hit;
+      primitive.active = hit;
+      setScrolling(false);
+      element.setPointerCapture(event.pointerId);
+    };
+    const move = (event: PointerEvent) => {
+      const { x, y } = point(event);
+      const { position: plan, onPositionChange: change, placing: side } = live.current;
+      if (dragging && plan && change) {
+        const price = priceSeries.current?.coordinateToPrice(y);
+        if (price != null) change(movePlanLine(plan, dragging, price));
+        event.stopPropagation();
+        return;
+      }
+      const hover = !side && plan ? lineAt(x, y) : null;
+      element.style.cursor = side ? 'crosshair' : hover ? 'ns-resize' : '';
+      if (primitive.active !== hover) {
+        primitive.active = hover;
+        primitive.update();
+      }
+    };
+    const up = (event: PointerEvent) => {
+      if (!dragging) return;
+      dragging = null;
+      primitive.active = null;
+      primitive.update();
+      setScrolling(true);
+      if (element.hasPointerCapture(event.pointerId)) element.releasePointerCapture(event.pointerId);
+    };
+
+    // On a touch screen a finger drag scrolls the page unless the touch is
+    // claimed when it starts. Claim it only on a plan line, or while placing,
+    // so every other touch still scrolls the page and pans the chart.
+    const touchStart = (event: TouchEvent) => {
+      const touch = event.touches[0];
+      if (!touch) return;
+      const rect = element.getBoundingClientRect();
+      const { placing: side, position: plan } = live.current;
+      if (side || (plan && lineAt(touch.clientX - rect.left, touch.clientY - rect.top, 14))) event.preventDefault();
+    };
+    const touchMove = (event: TouchEvent) => {
+      if (dragging) event.preventDefault();
+    };
+
+    element.addEventListener('pointerdown', down, { capture: true });
+    element.addEventListener('pointermove', move, { capture: true });
+    element.addEventListener('pointerup', up, { capture: true });
+    element.addEventListener('pointercancel', up, { capture: true });
+    element.addEventListener('touchstart', touchStart, { capture: true, passive: false });
+    element.addEventListener('touchmove', touchMove, { capture: true, passive: false });
+    return () => {
+      element.removeEventListener('touchstart', touchStart, { capture: true });
+      element.removeEventListener('touchmove', touchMove, { capture: true });
+      element.removeEventListener('pointerdown', down, { capture: true });
+      element.removeEventListener('pointermove', move, { capture: true });
+      element.removeEventListener('pointerup', up, { capture: true });
+      element.removeEventListener('pointercancel', up, { capture: true });
+    };
+  }, []);
 
   const shown = hoverLegend ?? legend;
   const pct = shown && shown.close - shown.change !== 0 ? (shown.change / (shown.close - shown.change)) * 100 : 0;

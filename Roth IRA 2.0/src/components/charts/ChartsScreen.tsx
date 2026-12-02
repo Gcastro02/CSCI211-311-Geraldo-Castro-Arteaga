@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { RefreshCw } from 'lucide-react';
+import { RefreshCw, TrendingDown, TrendingUp } from 'lucide-react';
 import { CHART_INTERVALS, ChartInterval, applyLivePrice, findInterval, isIntraday } from '../../lib/chartData';
 import { LiveQuote } from '../../lib/liveQuotes';
 import { cleanSearchInput } from '../../lib/symbolSearch';
 import { cn } from '../../lib/utils';
-import { PriceData } from '../../types';
+import { ExperienceLevel, PriceData } from '../../types';
+import { PositionPlan, PositionSide, isValidPlan } from '../../lib/positionPlan';
+import { PositionPanel } from './PositionPanel';
 import { getChartBars, getQuote, type Quote } from '../../services/openaiService';
 import { Change } from '../ui/Change';
 import { PriceFreshness, PriceStatus } from '../ui/PriceStatus';
@@ -13,6 +15,17 @@ import { ChartStyle, PriceChart } from './PriceChart';
 
 /** Per-browser chart preferences, like the theme. */
 const VIEW_KEY = 'roth_ira_chart_view';
+/** One position plan per symbol, kept until removed. */
+const PLANS_KEY = 'roth_ira_chart_positions';
+
+const readPlans = (): Record<string, PositionPlan> => {
+  try {
+    const saved = JSON.parse(localStorage.getItem(PLANS_KEY) || '{}');
+    return Object.fromEntries(Object.entries(saved).filter(([, plan]) => isValidPlan(plan))) as Record<string, PositionPlan>;
+  } catch {
+    return {};
+  }
+};
 const AVERAGE_CHOICES = [20, 50, 200];
 
 interface ChartView {
@@ -20,10 +33,12 @@ interface ChartView {
   style: ChartStyle;
   volume: boolean;
   averages: number[];
+  /** Share of the account a position plan risks at its stop. */
+  riskPct: number;
 }
 
 const readView = (): ChartView => {
-  const fallback: ChartView = { interval: '5m', style: 'candles', volume: true, averages: [] };
+  const fallback: ChartView = { interval: '5m', style: 'candles', volume: true, averages: [], riskPct: 0.01 };
   try {
     const saved = JSON.parse(localStorage.getItem(VIEW_KEY) || '{}');
     return {
@@ -31,6 +46,7 @@ const readView = (): ChartView => {
       style: saved.style === 'line' ? 'line' : 'candles',
       volume: saved.volume !== false,
       averages: Array.isArray(saved.averages) ? saved.averages.filter((n: unknown) => AVERAGE_CHOICES.includes(n as number)) : [],
+      riskPct: [0.005, 0.01, 0.02, 0.03, 0.05].includes(saved.riskPct) ? saved.riskPct : 0.01,
     };
   } catch {
     return fallback;
@@ -49,6 +65,10 @@ interface ChartsScreenProps {
   priceStatus: PriceFreshness;
   onOpenStock: (symbol: string) => void;
   formatCurrency: (amount: number) => string;
+  formatDate: (date?: string) => string;
+  /** Total portfolio value, where position sizing starts. */
+  accountSize: number;
+  level: ExperienceLevel;
 }
 
 const INDEXES = [
@@ -68,12 +88,41 @@ export function ChartsScreen({
   priceStatus,
   onOpenStock,
   formatCurrency,
+  formatDate,
+  accountSize,
+  level,
 }: ChartsScreenProps) {
   const [view, setView] = useState<ChartView>(readView);
   const [bars, setBars] = useState<PriceData[] | null>(null);
   const [quote, setQuote] = useState<Quote | null | undefined>(undefined);
   const [search, setSearch] = useState('');
+  const [plans, setPlans] = useState<Record<string, PositionPlan>>(readPlans);
+  const [placing, setPlacing] = useState<PositionSide | null>(null);
   const interval = findInterval(view.interval);
+  const plan = plans[symbol] ?? null;
+
+  const savePlan = (next: PositionPlan | null) => {
+    setPlans(current => {
+      const updated = { ...current };
+      if (next) updated[symbol] = next;
+      else delete updated[symbol];
+      try {
+        localStorage.setItem(PLANS_KEY, JSON.stringify(updated));
+      } catch {
+        // Blocked storage: the plan lasts until the page reloads.
+      }
+      return updated;
+    });
+  };
+
+  // A different stock doesn't inherit a half-finished placement.
+  useEffect(() => { setPlacing(null); }, [symbol]);
+  useEffect(() => {
+    if (!placing) return;
+    const cancel = (event: KeyboardEvent) => { if (event.key === 'Escape') setPlacing(null); };
+    window.addEventListener('keydown', cancel);
+    return () => window.removeEventListener('keydown', cancel);
+  }, [placing]);
 
   const updateView = (patch: Partial<ChartView>) => {
     setView(current => {
@@ -232,7 +281,29 @@ export function ChartsScreen({
           {AVERAGE_CHOICES.map(n => toggle(view.averages.includes(n), `MA ${n}`, () =>
             updateView({ averages: view.averages.includes(n) ? view.averages.filter(a => a !== n) : [...view.averages, n].sort((a, b) => a - b) })))}
         </div>
-        {bars && bars.length > 0 && (
+        <div role="group" aria-label="Position tool" className="flex items-center gap-1.5">
+          {(['long', 'short'] as const).map(side => (
+            <button
+              key={side}
+              type="button"
+              onClick={() => setPlacing(current => (current === side ? null : side))}
+              aria-pressed={placing === side}
+              title={side === 'long' ? 'Plan a trade that profits if the price rises' : 'Plan a trade that profits if the price falls'}
+              className={cn(
+                'flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors',
+                placing === side ? 'border-accent bg-accent-tint text-accent' : 'border-edge text-ink-2 hover:text-ink',
+              )}
+            >
+              {side === 'long' ? <TrendingUp className="h-3.5 w-3.5 text-up" aria-hidden="true" /> : <TrendingDown className="h-3.5 w-3.5 text-down" aria-hidden="true" />}
+              {side === 'long' ? 'Long' : 'Short'}
+            </button>
+          ))}
+        </div>
+        {placing ? (
+          <span role="status" className="ml-auto text-xs font-medium text-accent">
+            Click the chart at your entry price. Esc to cancel.
+          </span>
+        ) : bars && bars.length > 0 && (
           <span className="ml-auto text-xs text-muted">
             {bars.length.toLocaleString()} {interval.name} bars · drag to scroll back, scroll to zoom
           </span>
@@ -264,11 +335,30 @@ export function ChartsScreen({
               baseline={intraday && interval.id !== '1h' ? previousClose ?? undefined : undefined}
               formatPrice={formatCurrency}
               ariaLabel={`${symbol} ${interval.name} ${view.style === 'candles' ? 'candles' : 'line chart'}, ${bars.length} bars`}
+              position={plan}
+              placing={placing}
+              onPositionChange={next => { savePlan(next); setPlacing(null); }}
             />
           )}
         </section>
 
         <aside aria-label="Symbols" className="flex min-w-0 flex-col gap-5">
+          {plan && bars && bars.length > 0 && (
+            <PositionPanel
+              plan={plan}
+              onChange={savePlan}
+              onRemove={() => savePlan(null)}
+              bars={bars}
+              accountSize={accountSize}
+              riskPct={view.riskPct}
+              onRiskPctChange={riskPct => updateView({ riskPct })}
+              level={level}
+              formatCurrency={formatCurrency}
+              formatDate={date => (date.includes('T')
+                ? new Date(date).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
+                : formatDate(date))}
+            />
+          )}
           <section aria-labelledby="charts-mine">
             <h2 id="charts-mine" className="px-2 text-xs font-medium uppercase tracking-wide text-muted">Your stocks</h2>
             {panel.length === 0 ? (

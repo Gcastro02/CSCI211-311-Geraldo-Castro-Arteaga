@@ -216,9 +216,17 @@ branch per step:
    minute while the market is open. Yahoo quirks handled: `range=max` turns any
    bar size into 3-month bars, so all-time asks by date; weekly and monthly
    series end with an extra point for today, folded into the current bar.
-2. **Position / risk-reward tool** — entry, stop and target dragged on the
-   chart, showing risk, reward and the ratio; usable in Practice, explained in
-   plain words for beginners.
+2. ✅ **Position / risk-reward tool** — Long and Short buttons, then a click
+   on the chart places entry, stop and target (the stop 1.5 typical bar ranges
+   away, the target twice as far: 2 : 1). Drag any line, or type prices; the
+   entry carries the others, and stop and target can't cross it. The panel
+   shows the ratio, risk and reward a share, sizing from the account and a
+   risk-per-trade choice, and how the plan played out on the bars since entry
+   (one bar spanning both counts as the stop). One plan per stock, kept until
+   removed. Planning only: nothing is bought. In Practice, a held stock can
+   have a stop and target checked at each close; reaching either sells
+   everything at that close, labelled in the trade list. Touch: lines can be
+   dragged by finger, and a vertical swipe on any chart scrolls the page.
 3. **Drawings that save** — trend lines, horizontal lines, boxes and text, per
    stock, shared between the Charts tab and the stock page.
 4. **Session shading** — pre-market, regular hours and after-hours on intraday
